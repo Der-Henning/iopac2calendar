@@ -1,0 +1,49 @@
+name: Calendar checks
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  regression-tests:
+    name: Rust regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  live-accounts:
+    name: Live account check (opt-in)
+    if: vars.LIVE_CHECK_ENABLED == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate configured library accounts
+        env:
+          IOPAC_CONFIG: ${{ secrets.IOPAC_CONFIG }}
+          RUST_LOG: info
+        shell: bash
+        run: |
+          if [ -z "$IOPAC_CONFIG" ]; then
+            echo '::error::Set the IOPAC_CONFIG repository secret to the config.yaml contents.'
+            exit 1
+          fi
+          umask 077
+          config_path=$(mktemp)
+          trap 'rm -f "$config_path"' EXIT
+          printf '%s\n' "$IOPAC_CONFIG" > "$config_path"
+          cargo run --locked -- --check --config "$config_path"

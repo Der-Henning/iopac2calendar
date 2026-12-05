@@ -40,6 +40,9 @@ impl IopacConfig {
     }
 
     fn check(&self) -> Result<(), IopacError> {
+        if self.accounts.is_empty() {
+            return Err(IopacError("No library accounts configured".into()));
+        }
         for account in self.accounts.values() {
             if !self.libraries.contains_key(&account.library) {
                 return Err(IopacError(format!("Missing library {}", account.library)));

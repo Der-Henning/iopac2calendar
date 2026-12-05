@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile.rs
     volumes:
-    - ./config.yaml:/app/config.yaml
+    - ./config.yaml:/app/config.yaml:ro
     restart: always
     ports:
     - 8080:8080
@@ -13,6 +13,7 @@ services:
       SLEEP_TIME: 600
       PORT: 8080
       CONFIG_FILE: config.yaml
-      ICS_FILE: iopac.ics
       ICS_PATH: /iopac.ics
       EVENT_NAME: Bücherei Rückgabe
+      MAX_STALE_SECONDS: 1800
+      RUST_LOG: info

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use axum::{Router, extract::State, http::HeaderMap, response::IntoResponse, routing};
+use axum::{Json, Router, extract::State, http::HeaderMap, response::IntoResponse, routing};
 use chrono::{Local, TimeZone, Utc};
 use clap::Parser;
 use icalendar::{Alarm, Calendar, Class, Component, Event, EventLike};
@@ -7,12 +7,12 @@ use itertools::Itertools;
 use log::{debug, error, info};
 use reqwest::StatusCode;
 use std::str::FromStr;
-use std::{collections::HashMap, sync::Arc};
+use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::RwLock};
 use uuid::Uuid;
 
 use crate::config::IopacConfig;
-use crate::iopac::{Iopac, IopacData};
+use crate::iopac::{Iopac, IopacData, Snapshot};
 
 mod config;
 mod iopac;
@@ -33,8 +33,16 @@ struct Args {
     path: String,
 
     /// Sleep time between consecutive iopac checks
-    #[arg(long, short, env = "SLEEP_TIME", default_value_t = 30)]
+    #[arg(long, short, env = "SLEEP_TIME", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     sleep_time: u64,
+
+    /// Maximum age of a successful refresh (0 = max(3 * SLEEP_TIME, 120))
+    #[arg(long, env = "MAX_STALE_SECONDS", default_value_t = 0)]
+    max_stale_seconds: u64,
+
+    /// Fetch and validate all accounts once, then exit (nonzero on failure)
+    #[arg(long)]
+    check: bool,
 
     /// iCalendar event name
     #[arg(long, short, env = "EVENT_NAME", default_value_t = {"Bücherei Rückgabe".to_string()})]
@@ -64,7 +72,10 @@ async fn main() -> Result<()> {
     // Run health check
     if args.health_check {
         info!("Performing health check");
-        reqwest::get(format!("http://localhost:{}/health", args.port))
+        reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/health", args.port))
+            .timeout(Duration::from_secs(10))
+            .send()
             .await?
             .error_for_status()?;
         info!("OK");
@@ -73,14 +84,24 @@ async fn main() -> Result<()> {
 
     // Read config
     let config = IopacConfig::try_new(args.config)?;
-    debug!("{:#?}", config);
+    info!(
+        "Configured {} account(s) across {} library/libraries",
+        config.accounts.len(),
+        config.libraries.len()
+    );
 
     // Initialize data storage and iopac connector
-    let data: Arc<RwLock<IopacData>> = Arc::new(RwLock::new(HashMap::new()));
-    let iopac = Iopac::new(config, data.clone(), args.ignore_ssl);
+    let snapshot = Arc::new(RwLock::new(Snapshot::default()));
+    let iopac = Iopac::new(config, snapshot.clone(), args.ignore_ssl);
 
     // Run update data once and check for errors
-    iopac.update_data().await?;
+    let initial_update = iopac.update_data().await;
+    if args.check {
+        return initial_update;
+    }
+    if let Err(error) = initial_update {
+        error!("Initial refresh failed: {error:#}");
+    }
 
     // Create background worker that updates the data every x seconds
     let background_task = Arc::new(tokio::spawn(async move {
@@ -88,11 +109,21 @@ async fn main() -> Result<()> {
     }));
 
     // Define routers
+    let max_age = Duration::from_secs(if args.max_stale_seconds == 0 {
+        args.sleep_time.saturating_mul(3).max(120)
+    } else {
+        args.max_stale_seconds
+    });
     let router = Router::new()
         .route("/health", routing::get(health_check))
-        .with_state(background_task.clone())
         .route(&args.path, routing::get(get_calendar))
-        .with_state((data, args.name, args.alarm));
+        .with_state(AppState {
+            snapshot,
+            background_task: background_task.clone(),
+            name: args.name,
+            alarm: args.alarm,
+            max_age,
+        });
 
     // Start web-server
     let listener = TcpListener::bind(format!("0.0.0.0:{}", args.port)).await?;
@@ -139,17 +170,37 @@ async fn shutdown_signal() {
     }
 }
 
-type AppState = (Arc<RwLock<IopacData>>, String, bool);
+#[derive(Clone)]
+struct AppState {
+    snapshot: Arc<RwLock<Snapshot>>,
+    background_task: Arc<tokio::task::JoinHandle<()>>,
+    name: String,
+    alarm: bool,
+    max_age: Duration,
+}
 
 // Calender .ics file endpoint handler
 async fn get_calendar(State(state): State<AppState>) -> impl IntoResponse {
     // Read data and build ics file
-    let guard = state.0.read().await;
-    let ics = build_calendar(&guard, &state.1, state.2).to_string();
+    let guard = state.snapshot.read().await;
+    if guard.last_success.is_none() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No successful library refresh yet",
+        )
+            .into_response();
+    }
+    let stale = !guard.healthy(state.max_age) || state.background_task.is_finished();
+    let ics = build_calendar(&guard.data, &state.name, state.alarm).to_string();
     drop(guard);
 
     // Create response
     let mut headers = HeaderMap::new();
+    headers.insert("cache-control", "no-store".parse().unwrap());
+    headers.insert(
+        "x-calendar-stale",
+        if stale { "true" } else { "false" }.parse().unwrap(),
+    );
     headers.insert(
         reqwest::header::CONTENT_TYPE,
         "text/calendar; charset=utf-8".parse().unwrap(),
@@ -162,18 +213,47 @@ async fn get_calendar(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 // Health check endpoint handler
-// Unhealthy when background task is not running
-async fn health_check(State(state): State<Arc<tokio::task::JoinHandle<()>>>) -> impl IntoResponse {
-    if state.is_finished() {
-        (StatusCode::INTERNAL_SERVER_ERROR, "Background Task down").into_response()
-    } else {
-        (StatusCode::OK, "OK").into_response()
+// A live worker alone is insufficient: authentication, parsing and freshness must also be healthy.
+async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
+    let snapshot = state.snapshot.read().await;
+    let worker_running = !state.background_task.is_finished();
+    let healthy = worker_running && snapshot.healthy(state.max_age);
+    #[derive(serde::Serialize)]
+    struct Health {
+        healthy: bool,
+        worker_running: bool,
+        last_success: Option<String>,
+        age_seconds: Option<u64>,
+        consecutive_failures: u64,
+        last_error: Option<String>,
+        checkouts: usize,
     }
+    let body = Health {
+        healthy,
+        worker_running,
+        last_success: snapshot.last_success_at.map(|time| time.to_rfc3339()),
+        age_seconds: snapshot.last_success.map(|time| time.elapsed().as_secs()),
+        consecutive_failures: snapshot.consecutive_failures,
+        last_error: snapshot.last_error.clone(),
+        checkouts: snapshot.data.values().map(Vec::len).sum(),
+    };
+    (
+        if healthy {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        [("cache-control", "no-store")],
+        Json(body),
+    )
+        .into_response()
 }
 
 // Background task that updates iopac data every x seconds
 async fn polling_task(iopac: Iopac, sleep_time: u64) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(sleep_time));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await; // Startup already attempted a refresh.
     loop {
         ticker.tick().await;
         if let Err(error) = iopac.update_data().await {
@@ -190,22 +270,22 @@ fn make_uid(data: &str) -> String {
 
 // Build ics calendar from iopac data
 fn build_calendar(data: &IopacData, event_name: &str, alarm: bool) -> Calendar {
-    let event_name = std::env::var("EVENT_NAME").unwrap_or(event_name.to_string());
     let mut cal = Calendar::new();
     cal.name("IOPAC");
 
     // Create a single event for all items with the same return date
-    for (return_on, items) in data {
+    for (return_on, items) in data.iter().sorted_by_key(|(date, _)| *date) {
         let mut event = Event::new();
         event
             .uid(&make_uid(&return_on.to_string()))
             .class(Class::Public)
-            .summary(&event_name)
+            .summary(event_name)
             .all_day(*return_on);
 
         // Aggregate items to list for event body
         let description = items
             .iter()
+            .sorted_by_key(|r| (&r.account, &r.title, &r.media_type))
             .map(|r| {
                 let reserved = if r.reserved { " RESERVIERT" } else { "" };
                 format!("{}: {} [{}]{}", r.account, r.title, r.media_type, reserved)
@@ -233,4 +313,125 @@ fn build_calendar(data: &IopacData, event_name: &str, alarm: bool) -> Calendar {
     }
 
     cal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> AppState {
+        AppState {
+            snapshot: Arc::new(RwLock::new(Snapshot::default())),
+            background_task: Arc::new(tokio::spawn(std::future::pending())),
+            name: "Library returns".into(),
+            alarm: true,
+            max_age: Duration::from_secs(120),
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoints_distinguish_initial_failure_cached_data_staleness_and_worker_failure() {
+        let state = state();
+        assert_eq!(
+            health_check(State(state.clone()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            get_calendar(State(state.clone()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        {
+            let mut snapshot = state.snapshot.write().await;
+            snapshot.last_success = Some(std::time::Instant::now());
+            snapshot.last_success_at = Some(Utc::now());
+            let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+            snapshot.data.insert(
+                date,
+                vec![iopac::IopacDatum {
+                    account: "one".into(),
+                    title: "A book".into(),
+                    media_type: "Buch".into(),
+                    reserved: false,
+                }],
+            );
+        }
+        assert_eq!(
+            health_check(State(state.clone()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::OK
+        );
+        let response = get_calendar(State(state.clone())).await.into_response();
+        assert_eq!(response.headers()["x-calendar-stale"], "false");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ics = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(ics.contains("BEGIN:VCALENDAR"));
+        assert!(ics.contains("BEGIN:VEVENT"));
+        assert!(ics.contains("DTSTART;VALUE=DATE:20261215"));
+        assert!(ics.contains("SUMMARY:Library returns"));
+        assert!(ics.contains("one: A book [Buch]"));
+        assert!(ics.contains("BEGIN:VALARM"));
+        state.snapshot.write().await.last_error = Some("Structure changed".into());
+        assert_eq!(
+            health_check(State(state.clone()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let response = get_calendar(State(state.clone())).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-calendar-stale"], "true");
+        {
+            let mut snapshot = state.snapshot.write().await;
+            snapshot.last_error = None;
+            snapshot.last_success = Some(std::time::Instant::now() - Duration::from_secs(121));
+        }
+        assert_eq!(
+            health_check(State(state.clone()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        state.snapshot.write().await.last_success = Some(std::time::Instant::now());
+        state.background_task.abort();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            health_check(State(state.clone()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn event_ids_remain_stable_and_items_are_grouped_by_due_date() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let item = iopac::IopacDatum {
+            account: "one".into(),
+            title: "A book".into(),
+            media_type: "Buch".into(),
+            reserved: true,
+        };
+        let mut data = IopacData::from([(date, vec![item.clone(), item])]);
+        let calendar = build_calendar(&data, "Returns", false).to_string();
+        assert_eq!(calendar.matches("BEGIN:VEVENT").count(), 1);
+        assert!(calendar.contains("RESERVIERT"));
+        assert!(calendar.contains(&make_uid(&date.to_string())));
+        data.get_mut(&date).unwrap().pop();
+        let updated = build_calendar(&data, "Returns", false).to_string();
+        assert!(updated.contains(&make_uid(&date.to_string())));
+        assert!(!updated.contains("BEGIN:VALARM"));
+    }
 }

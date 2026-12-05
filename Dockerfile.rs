@@ -5,7 +5,7 @@ RUN apk add --no-cache musl-dev tzdata
 
 WORKDIR /app
 COPY . .
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM scratch AS runtime
 ENV RUST_LOG=info

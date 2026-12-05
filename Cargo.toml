@@ -13,16 +13,14 @@ clap = { version = "4", features = [ "derive", "env" ] }
 env_logger = "0.11"
 futures = "0.3"
 icalendar = "0.17"
-itertools = "0.14"
+itertools = "0.15"
 log = "0.4"
 md5 = "0.8"
 regex = "1"
-reqwest = "0.13"
-scraper = "0.26"
+reqwest = { version = "0.13", features = [ "cookies", "form" ] }
+scraper = "0.29"
 serde = { version = "1", features = [ "derive" ] }
-serde_html_form = "0.4"
 serde_yaml = "0.9"
-table-extract = "0.2"
 tokio = { version = "1", features = [ "macros", "rt-multi-thread", "signal" ] }
 uuid = "1"
 
